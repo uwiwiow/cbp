@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly CBP_VERSION='1.0.0'
+
+die() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+show_help() {
+    cat <<'EOF'
+Usage: cbp [OPTION]
+
+Generates a CMakeLists.txt for a C project in the current directory.
+Searches the project root (non-recursively) and src/ (recursively).
+Never replaces an existing CMakeLists.txt without confirmation.
+
+Options:
+  -h, --help       Show this help
+  -v, --version    Show the version
+
+Library configuration:
+  $XDG_CONFIG_HOME/cbp/config or ~/.config/cbp/config
+EOF
+}
+
+show_version() {
+    printf 'cbp %s\n' "$CBP_VERSION"
+}
+
+cmake_escape() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//;/\\;}
+    printf '%s' "$value"
+}
+
+discover_files() {
+    local kind=$1
+    local -a expressions=()
+
+    case "$kind" in
+        code)
+            expressions=( \( -name '*.c' -o -name '*.h' \) )
+            ;;
+        object)
+            expressions=( -name '*.o' )
+            ;;
+        *)
+            die "unknown search type: $kind"
+            ;;
+    esac
+
+    while IFS= read -r -d '' path; do
+        DISCOVERED_FILES+=("${path#./}")
+    done < <(
+        {
+            find . -maxdepth 1 -type f "${expressions[@]}" -print0
+            if [[ -d src ]]; then
+                find src -type f "${expressions[@]}" -print0
+            fi
+        } | sort -z
+    )
+}
+
+has_link_input() {
+    local file
+
+    for file in "$@"; do
+        [[ $file == *.c || $file == *.o ]] && return 0
+    done
+    return 1
+}
+
+trim_whitespace() {
+    local value=$1
+
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    printf '%s' "$value"
+}
+
+load_library_config() {
+    local line spec package target line_number=0
+
+    LIBRARY_PACKAGES=()
+    LIBRARY_TARGETS=()
+
+    if [[ -n ${XDG_CONFIG_HOME:-} ]]; then
+        CONFIG_FILE="$XDG_CONFIG_HOME/cbp/config"
+    elif [[ -n ${HOME:-} ]]; then
+        CONFIG_FILE="$HOME/.config/cbp/config"
+    else
+        CONFIG_FILE=''
+        return 0
+    fi
+
+    [[ -f $CONFIG_FILE ]] || return 0
+
+    while IFS= read -r line || [[ -n $line ]]; do
+        ((line_number += 1))
+        line=$(trim_whitespace "$line")
+        [[ -z $line || $line == \#* ]] && continue
+
+        case "$line" in
+            library=*) spec=$(trim_whitespace "${line#library=}") ;;
+            *) die "invalid entry in $CONFIG_FILE:$line_number; expected library=package[|target]" ;;
+        esac
+
+        if [[ $spec == *'|'* ]]; then
+            package=$(trim_whitespace "${spec%%|*}")
+            target=$(trim_whitespace "${spec#*|}")
+        else
+            package=$spec
+            target=$spec
+        fi
+
+        [[ $package =~ ^[[:alnum:]_.+-]+$ ]] || \
+            die "invalid CMake package name in $CONFIG_FILE:$line_number"
+        [[ $target =~ ^[[:alnum:]_.:+-]+$ ]] || \
+            die "invalid CMake target name in $CONFIG_FILE:$line_number"
+
+        LIBRARY_PACKAGES+=("$package")
+        LIBRARY_TARGETS+=("$target")
+    done < "$CONFIG_FILE"
+}
+
+choose_libraries() {
+    local index answer package target
+
+    SELECTED_LIBRARY_PACKAGES=()
+    SELECTED_LIBRARY_TARGETS=()
+    ((${#LIBRARY_PACKAGES[@]} > 0)) || return 0
+
+    printf '\nConfigured libraries:\n'
+    for index in "${!LIBRARY_PACKAGES[@]}"; do
+        package=${LIBRARY_PACKAGES[$index]}
+        target=${LIBRARY_TARGETS[$index]}
+        read -r -p "Add $package (target $target)? [y/N]: " answer || true
+        case "$answer" in
+            y|Y|yes|Yes|YES)
+                SELECTED_LIBRARY_PACKAGES+=("$package")
+                SELECTED_LIBRARY_TARGETS+=("$target")
+                ;;
+        esac
+    done
+}
+
+choose_standard() {
+    local choice
+
+    printf '\nC standard:\n'
+    printf '  1) C23 (current and recommended)\n'
+    printf '  2) C2y (experimental draft after C23)\n'
+    printf '  3) C17\n'
+    printf '  4) C11\n'
+    printf '  5) C99\n'
+
+    while true; do
+        read -r -p 'Selection [1]: ' choice || true
+        choice=${choice:-1}
+        case "$choice" in
+            1) C_STANDARD=23; C2Y_MODE=false; return ;;
+            2) C_STANDARD=23; C2Y_MODE=true; return ;;
+            3) C_STANDARD=17; C2Y_MODE=false; return ;;
+            4) C_STANDARD=11; C2Y_MODE=false; return ;;
+            5) C_STANDARD=99; C2Y_MODE=false; return ;;
+            *) printf 'Invalid selection. Enter a number from 1 to 5.\n' ;;
+        esac
+    done
+}
+
+choose_file_mode() {
+    local choice
+
+    printf '\nHow should files be added?\n'
+    printf '  1) GLOB_RECURSE: CMake automatically detects changes under src/\n'
+    printf '  2) Explicit list: select files now\n'
+
+    while true; do
+        read -r -p 'Selection [1]: ' choice || true
+        choice=${choice:-1}
+        case "$choice" in
+            1) FILE_MODE=glob; return ;;
+            2) FILE_MODE=explicit; return ;;
+            *) printf 'Invalid selection. Enter 1 or 2.\n' ;;
+        esac
+    done
+}
+
+ask_for_objects() {
+    local answer
+
+    INCLUDE_OBJECTS=false
+    ((${#OBJECT_FILES[@]} > 0)) || return 0
+
+    printf '\nPrecompiled object files (.o) were found:\n'
+    printf '  %s\n' "${OBJECT_FILES[@]}"
+    printf '.o files depend on the compiler and platform and should not normally\n'
+    printf 'be treated as sources. They are only added if you confirm.\n'
+    read -r -p 'Include them when linking? [y/N]: ' answer || true
+    case "$answer" in
+        y|Y|yes|Yes|YES) INCLUDE_OBJECTS=true ;;
+    esac
+}
+
+print_candidates() {
+    local index
+
+    printf '\nFiles found:\n'
+    for index in "${!ALL_FILES[@]}"; do
+        if [[ ${ALL_FILES[$index]} == *.o ]]; then
+            printf '  %2d) %s  [precompiled object]\n' "$((index + 1))" "${ALL_FILES[$index]}"
+        else
+            printf '  %2d) %s\n' "$((index + 1))" "${ALL_FILES[$index]}"
+        fi
+    done
+}
+
+select_explicit_files() {
+    local answer token start end number index
+    local -a tokens=()
+    local -a selected_flags=()
+
+    ALL_FILES=("${CODE_FILES[@]}" "${OBJECT_FILES[@]}")
+    ((${#ALL_FILES[@]} > 0)) || die 'no .c, .h, or .o files were found'
+    print_candidates
+    printf 'Enter space-separated numbers, ranges such as 2-5, or "a" for all.\n'
+
+    while true; do
+        read -r -p 'Files [a]: ' answer || true
+        answer=${answer:-a}
+        SELECTED_FILES=()
+        selected_flags=()
+
+        if [[ $answer == a || $answer == A ]]; then
+            SELECTED_FILES=("${ALL_FILES[@]}")
+            break
+        fi
+
+        read -r -a tokens <<< "$answer"
+        for token in "${tokens[@]}"; do
+            if [[ $token =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                start=${BASH_REMATCH[1]}
+                end=${BASH_REMATCH[2]}
+                ((start <= end)) || { number=$start; start=$end; end=$number; }
+                for ((number = start; number <= end; number++)); do
+                    ((number >= 1 && number <= ${#ALL_FILES[@]})) || continue
+                    selected_flags[number-1]=1
+                done
+            elif [[ $token =~ ^[0-9]+$ ]] && ((token >= 1 && token <= ${#ALL_FILES[@]})); then
+                selected_flags[token-1]=1
+            fi
+        done
+
+        for index in "${!ALL_FILES[@]}"; do
+            [[ ${selected_flags[$index]:-} == 1 ]] && SELECTED_FILES+=("${ALL_FILES[$index]}")
+        done
+
+        ((${#SELECTED_FILES[@]} > 0)) && break
+        printf 'No valid files were selected.\n'
+    done
+}
+
+write_header() {
+    local output=$1
+
+    {
+        printf 'cmake_minimum_required(VERSION %s)\n\n' "$CMAKE_VERSION"
+        printf 'project(%s VERSION 0.1.0 LANGUAGES C)\n\n' "$PROJECT_NAME"
+        printf 'set(CMAKE_C_STANDARD %s)\n' "$C_STANDARD"
+        printf 'set(CMAKE_C_STANDARD_REQUIRED ON)\n'
+        printf 'set(CMAKE_C_EXTENSIONS OFF)\n'
+        printf 'set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n\n'
+    } >> "$output"
+}
+
+write_glob_sources() {
+    local output=$1 dollar='$'
+
+    {
+        printf 'file(GLOB PROJECT_ROOT_FILES CONFIGURE_DEPENDS\n'
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/*.c"\n' "$dollar"
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/*.h"\n' "$dollar"
+        if [[ $INCLUDE_OBJECTS == true ]]; then
+            printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/*.o"\n' "$dollar"
+        fi
+        printf ')\n\n'
+        printf 'file(GLOB_RECURSE PROJECT_SRC_FILES CONFIGURE_DEPENDS\n'
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/src/*.c"\n' "$dollar"
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/src/*.h"\n' "$dollar"
+        if [[ $INCLUDE_OBJECTS == true ]]; then
+            printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/src/*.o"\n' "$dollar"
+        fi
+        printf ')\n\n'
+        printf 'set(PROJECT_SOURCES %s{PROJECT_ROOT_FILES} %s{PROJECT_SRC_FILES})\n\n' "$dollar" "$dollar"
+    } >> "$output"
+}
+
+write_explicit_sources() {
+    local output=$1 file escaped
+
+    printf 'set(PROJECT_SOURCES\n' >> "$output"
+    for file in "${SELECTED_FILES[@]}"; do
+        escaped=$(cmake_escape "$file")
+        printf '    "%s"\n' "$escaped" >> "$output"
+    done
+    printf ')\n\n' >> "$output"
+}
+
+write_target() {
+    local output=$1 dollar='$'
+    local index package target
+    local -A discovered_packages=()
+
+    {
+        for package in "${SELECTED_LIBRARY_PACKAGES[@]}"; do
+            if [[ -z ${discovered_packages[$package]+present} ]]; then
+                printf 'find_package(%s REQUIRED)\n' "$package"
+                discovered_packages[$package]=present
+            fi
+        done
+        ((${#SELECTED_LIBRARY_PACKAGES[@]} > 0)) && printf '\n'
+
+        printf 'add_executable(%s %s{PROJECT_SOURCES})\n\n' "$PROJECT_NAME" "$dollar"
+        printf 'target_include_directories(%s PRIVATE\n' "$PROJECT_NAME"
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}"\n' "$dollar"
+        printf '    "%s{CMAKE_CURRENT_SOURCE_DIR}/src"\n' "$dollar"
+        printf ')\n'
+
+        if ((${#SELECTED_LIBRARY_TARGETS[@]} > 0)); then
+            printf '\ntarget_link_libraries(%s PRIVATE\n' "$PROJECT_NAME"
+            for index in "${!SELECTED_LIBRARY_TARGETS[@]}"; do
+                target=${SELECTED_LIBRARY_TARGETS[$index]}
+                printf '    %s\n' "$target"
+            done
+            printf ')\n'
+        fi
+
+        printf '\nadd_custom_target(run\n'
+        printf '    COMMAND "%s{CMAKE_COMMAND}" -E echo ""\n' "$dollar"
+        printf '    COMMAND "%s{CMAKE_COMMAND}" -E echo "========== Running %s =========="\n' "$dollar" "$PROJECT_NAME"
+        printf '    COMMAND $<TARGET_FILE:%s>\n' "$PROJECT_NAME"
+        printf '    COMMAND "%s{CMAKE_COMMAND}" -E echo ""\n' "$dollar"
+        printf '    DEPENDS %s\n' "$PROJECT_NAME"
+        printf '    USES_TERMINAL\n'
+        printf ')\n'
+
+        if [[ $C2Y_MODE == true ]]; then
+            printf '\ninclude(CheckCCompilerFlag)\n'
+            printf 'check_c_compiler_flag("-std=c2y" CBP_COMPILER_SUPPORTS_C2Y)\n'
+            printf 'if(NOT CBP_COMPILER_SUPPORTS_C2Y)\n'
+            printf '    message(FATAL_ERROR "The compiler does not support -std=c2y")\n'
+            printf 'endif()\n'
+            printf 'target_compile_options(%s PRIVATE "-std=c2y")\n' "$PROJECT_NAME"
+        fi
+    } >> "$output"
+}
+
+confirm_step() {
+    local prompt=$1 answer
+
+    read -r -p "$prompt [Y/n]: " answer || true
+    case "$answer" in
+        ''|y|Y|yes|Yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+open_in_editor() {
+    local editor_value=${EDITOR:-}
+    local -a editor_command=()
+
+    if [[ -z $editor_value ]]; then
+        printf '\nEDITOR is not set. CMakeLists.txt was not opened.\n' >&2
+        return 0
+    fi
+
+    read -r -a editor_command <<< "$editor_value"
+    if ((${#editor_command[@]} == 0)) || ! command_exists "${editor_command[0]}"; then
+        printf '\nEDITOR does not point to an available command: %s\n' "$editor_value" >&2
+        return 0
+    fi
+
+    printf '\nOpening CMakeLists.txt with %s...\n' "$editor_value"
+    "${editor_command[@]}" CMakeLists.txt || \
+        printf 'The editor exited with an error.\n' >&2
+}
+
+run_project_workflow() {
+    if ! confirm_step 'Configure the project?'; then
+        return 0
+    fi
+
+    if ! cmake -S . -B build; then
+        printf 'Configuration failed. Build and run were skipped.\n' >&2
+        return 0
+    fi
+
+    if ! confirm_step 'Build the project?'; then
+        return 0
+    fi
+
+    if ! cmake --build build; then
+        printf 'Build failed. Run was skipped.\n' >&2
+        return 0
+    fi
+
+    if ! confirm_step 'Run the project?'; then
+        return 0
+    fi
+
+    if [[ ! -x ./build/$PROJECT_NAME ]]; then
+        printf 'Executable not found: ./build/%s\n' "$PROJECT_NAME" >&2
+        return 0
+    fi
+
+    printf '\n========== Running %s ==========\n' "$PROJECT_NAME"
+    "./build/$PROJECT_NAME" || \
+        printf 'The executable exited with a non-zero status.\n' >&2
+    printf '\n'
+}
+
+main() {
+    local raw_name answer temp_file
+
+    if (($# > 0)); then
+        (($# == 1)) || die 'only one option can be used at a time'
+        case "$1" in
+            -h|--help) show_help; exit 0 ;;
+            -v|--version) show_version; exit 0 ;;
+            *) die "unknown argument: $1" ;;
+        esac
+    fi
+
+    command_exists cmake || die 'cmake is not installed or is not available in PATH'
+    load_library_config
+    CMAKE_VERSION=$(cmake --version | awk 'NR == 1 { print $3 }')
+    [[ $CMAKE_VERSION =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || \
+        die 'could not detect the installed CMake version'
+
+    raw_name=${PWD##*/}
+    PROJECT_NAME=${raw_name//[^[:alnum:]_.+-]/_}
+    [[ -n $PROJECT_NAME ]] || PROJECT_NAME=c_project
+    [[ $PROJECT_NAME =~ ^[[:alnum:]_] ]] || PROJECT_NAME="project_$PROJECT_NAME"
+
+    if [[ -e CMakeLists.txt ]]; then
+        read -r -p 'CMakeLists.txt already exists. Replace it? [y/N]: ' answer || true
+        case "$answer" in
+            y|Y|yes|Yes|YES) ;;
+            *) printf 'No changes were made.\n'; exit 0 ;;
+        esac
+    fi
+
+    DISCOVERED_FILES=()
+    discover_files code
+    CODE_FILES=("${DISCOVERED_FILES[@]}")
+    DISCOVERED_FILES=()
+    discover_files object
+    OBJECT_FILES=("${DISCOVERED_FILES[@]}")
+
+    ((${#CODE_FILES[@]} + ${#OBJECT_FILES[@]} > 0)) || \
+        die 'no .c, .h, or .o files were found in the project root or src/'
+
+    choose_standard
+    choose_file_mode
+
+    INCLUDE_OBJECTS=false
+    if [[ $FILE_MODE == glob ]]; then
+        ask_for_objects
+        LINK_INPUTS=("${CODE_FILES[@]}")
+        [[ $INCLUDE_OBJECTS == true ]] && LINK_INPUTS+=("${OBJECT_FILES[@]}")
+    else
+        select_explicit_files
+        LINK_INPUTS=("${SELECTED_FILES[@]}")
+    fi
+
+    has_link_input "${LINK_INPUTS[@]}" || \
+        die 'the selection needs at least one .c or .o file to create an executable'
+
+    choose_libraries
+
+    temp_file=$(mktemp ./.CMakeLists.txt.cbp.XXXXXX)
+    trap 'rm -f -- "$temp_file"' EXIT
+    write_header "$temp_file"
+    if [[ $FILE_MODE == glob ]]; then
+        write_glob_sources "$temp_file"
+    else
+        write_explicit_sources "$temp_file"
+    fi
+    write_target "$temp_file"
+    mv -- "$temp_file" CMakeLists.txt
+    trap - EXIT
+
+    printf '\nCMakeLists.txt created for "%s".\n' "$PROJECT_NAME"
+    printf 'Minimum CMake version: %s (installed version).\n' "$CMAKE_VERSION"
+    run_project_workflow
+    open_in_editor
+}
+
+main "$@"
